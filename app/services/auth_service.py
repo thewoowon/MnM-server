@@ -27,7 +27,23 @@ logger = logging.getLogger(__name__)
 
 JWT_SECRET_KEY = os.getenv("JWT_SECRET_KEY")
 JWT_ALGORITHM = os.getenv("JWT_ALGORITHM")
-GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID")
+GOOGLE_JWKS_URL = "https://www.googleapis.com/oauth2/v3/certs"
+GOOGLE_ISSUERS = ("accounts.google.com", "https://accounts.google.com")
+# id_token의 aud로 허용할 OAuth client id (iOS, Android). 공개값이며 앱 바이너리에도 포함됨.
+GOOGLE_CLIENT_IDS = [
+    c.strip()
+    for c in os.getenv(
+        "GOOGLE_CLIENT_IDS",
+        "713683694099-ufm73jvspgq56394lat5cmce9tdq3tgd.apps.googleusercontent.com,"
+        "713683694099-t5qt2u9qrhdsg5a3uvg6e5mqq0miupf5.apps.googleusercontent.com",
+    ).split(",")
+    if c.strip()
+]
+
+
+def allow_legacy_google_login() -> bool:
+    """email-only 구글 로그인(1.0.1 이하 앱) 허용 여부. 새 앱 보급 후 false로 전환."""
+    return os.getenv("ALLOW_LEGACY_GOOGLE_LOGIN", "true").lower() == "true"
 APPLE_PUBLIC_KEYS_URL = "https://appleid.apple.com/auth/keys"
 # iOS 앱의 실제 bundle id. Apple identity token의 aud(audience)와 일치해야 한다.
 APPLE_BUNDLE_ID = os.getenv("APPLE_BUNDLE_ID", "com.lululala.mnm")
@@ -49,78 +65,151 @@ def create_refresh_token(data: dict, expires_delta: timedelta):
     return encoded_jwt
 
 
+def issue_login_response(db: Session, user: User, is_new_user: bool) -> JSONResponse:
+    """access/refresh 토큰을 발급·저장하고, RN 앱 형식(헤더)으로 응답한다."""
+    access_token = create_access_token(
+        data={"sub": user.email, "user_id": user.id},
+        expires_delta=timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES),
+    )
+    refresh_token = create_refresh_token(
+        data={"sub": user.email, "user_id": user.id},
+        expires_delta=timedelta(days=REFRESH_TOKEN_EXPIRE_DAYS),
+    )
+
+    existing_token = db.query(Token).filter(Token.user_id == user.id).first()
+    if existing_token:
+        existing_token.refresh_token = refresh_token
+        existing_token.is_active = True
+    else:
+        db.add(Token(user_id=user.id, refresh_token=refresh_token, is_active=True))
+    db.commit()
+
+    user_data = {
+        "id": user.id,
+        "name": user.name,
+        "email": user.email,
+        "profile_pic": user.profile_pic,
+        "provider": user.provider,
+    }
+
+    return JSONResponse(
+        # is_new_user: 앱이 /users/verify 없이 회원가입 화면 이동 여부를 판단하는 용도
+        content={"user": user_data, "is_new_user": is_new_user},
+        status_code=200,
+        headers={
+            "Authorization": f"Bearer {access_token}",
+            "RefreshToken": f"RefreshToken {refresh_token}",
+        },
+    )
+
+
+def verify_google_id_token(id_token: str) -> dict:
+    """
+    Google id_token의 서명(Google 공개키), aud(우리 앱 client id), iss, 만료를 검증한다.
+    """
+    try:
+        signing_key = _google_jwks_client().get_signing_key_from_jwt(id_token)
+        claims = jwt.decode(
+            id_token,
+            signing_key.key,
+            algorithms=["RS256"],
+            audience=GOOGLE_CLIENT_IDS,
+        )
+    except jwt.ExpiredSignatureError:
+        raise HTTPException(status_code=400, detail="Google token has expired")
+    except Exception as e:
+        logger.warning("google token verify failed: %s", type(e).__name__)
+        raise HTTPException(status_code=400, detail="Invalid Google token")
+
+    if claims.get("iss") not in GOOGLE_ISSUERS:
+        raise HTTPException(status_code=400, detail="Invalid Google token")
+    if not claims.get("email") or not claims.get("email_verified"):
+        raise HTTPException(status_code=400, detail="Google email is not verified")
+    if not claims.get("sub"):
+        raise HTTPException(status_code=400, detail="Invalid Google token")
+    return claims
+
+
+_jwks_client = None
+
+
+def _google_jwks_client() -> jwt.PyJWKClient:
+    # 공개키를 캐시해서 매 로그인마다 Google에 요청하지 않도록 한다.
+    global _jwks_client
+    if _jwks_client is None:
+        _jwks_client = jwt.PyJWKClient(GOOGLE_JWKS_URL)
+    return _jwks_client
+
+
+def find_google_user(db: Session, google_sub: str, email: str):
+    user = (
+        db.query(User)
+        .filter(User.provider == "google", User.provider_id == google_sub)
+        .first()
+    )
+    if user:
+        return user
+    user = db.query(User).filter(User.email == email).first()
+    if user and user.provider == "google" and not user.provider_id:
+        # 예전 email-only 방식으로 가입한 사용자: 이번에 검증된 Google ID를 연결해 둔다
+        user.provider_id = google_sub
+        db.commit()
+    return user
+
+
 async def google_auth(request: Request, db: Session):
-    # TODO(security): 현재는 요청 본문의 email만으로 로그인시킨다 (검증 없음).
-    # 앱 1.0.2가 id_token을 보내기 시작하면, 여기서 Google id_token을 검증하고
-    # email-only 요청은 거부하도록 바꿔야 한다.
     try:
         data = await request.json()
+        id_token = data.get("id_token")
+
+        if id_token:
+            # 1.0.2 이후 앱: Google이 서명한 id_token을 검증하고 그 안의 값만 사용
+            claims = verify_google_id_token(id_token)
+            email = claims["email"]
+            user = find_google_user(db, claims["sub"], email)
+            is_new_user = user is None
+            if is_new_user:
+                user = create_user(
+                    db=db,
+                    user=UserCreate(
+                        name=claims.get("name") or "Unknown",
+                        email=email,
+                        profile_pic=claims.get("picture") or DEFAULT_PROFILE_PIC,
+                        provider="google",
+                        provider_id=claims["sub"],
+                    ),
+                )
+            return issue_login_response(db, user, is_new_user)
+
+        # 1.0.1 이하 앱: 검증 없이 email만 보낸다.
+        # 보안상 위험하므로 새 앱 보급 후 ALLOW_LEGACY_GOOGLE_LOGIN=false 로 차단한다.
+        if not allow_legacy_google_login():
+            raise HTTPException(
+                status_code=426,
+                detail="앱을 최신 버전으로 업데이트해주세요.",
+            )
 
         email = data.get("email")
-
         if not email:
             raise HTTPException(status_code=400, detail="Email is missing in token")
 
-        # 사용자 조회 또는 생성
         user = db.query(User).filter(User.email == email).first()
-
-        if not user:
-            # 새로운 사용자 생성
+        is_new_user = user is None
+        if is_new_user:
             user = create_user(
                 db=db,
                 user=UserCreate(
                     name=data.get("name", "Unknown"),
                     email=email,
-                    profile_pic=data.get("photoUrl",DEFAULT_PROFILE_PIC),
+                    profile_pic=data.get("photoUrl", DEFAULT_PROFILE_PIC),
                     provider="google",
                     provider_id=data.get("sub", ""),
                 ),
             )
+        return issue_login_response(db, user, is_new_user)
 
-        # 토큰 생성
-        access_token_expires = timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
-        refresh_token_expires = timedelta(days=REFRESH_TOKEN_EXPIRE_DAYS)
-
-        access_token = create_access_token(
-            data={"sub": user.email, "user_id": user.id},
-            expires_delta=access_token_expires,
-        )
-
-        refresh_token = create_refresh_token(
-            data={"sub": user.email, "user_id": user.id},
-            expires_delta=refresh_token_expires,
-        )
-
-        # Refresh Token을 DB에 저장
-        existing_token = db.query(Token).filter(Token.user_id == user.id).first()
-        if existing_token:
-            existing_token.refresh_token = refresh_token
-            existing_token.is_active = True
-        else:
-            new_token = Token(
-                user_id=user.id, refresh_token=refresh_token, is_active=True
-            )
-            db.add(new_token)
-        db.commit()
-
-        # 사용자 데이터 및 토큰 반환
-        user_data = {
-            "id": user.id,
-            "name": user.name,
-            "email": user.email,
-            "profile_pic": user.profile_pic,
-            "provider": user.provider,
-        }
-
-        # RN 앱 형식에 맞게 헤더로 토큰 반환
-        return JSONResponse(
-            content={"user": user_data},
-            status_code=200,
-            headers={
-                "Authorization": f"Bearer {access_token}",
-                "RefreshToken": f"RefreshToken {refresh_token}",
-            },
-        )
+    except HTTPException:
+        raise
     except Exception as e:
         logger.warning("auth error: %s", type(e).__name__)
         raise HTTPException(status_code=400, detail="Invalid token")
@@ -231,8 +320,9 @@ async def apple_auth(request: Request, db: Session):
             raise HTTPException(status_code=400, detail="Invalid Apple token")
 
         user = find_apple_user(db, apple_user_id, token_email)
+        is_new_user = user is None
 
-        if not user:
+        if is_new_user:
             if not token_email:
                 raise HTTPException(
                     status_code=400, detail="Email not found in Apple token"
@@ -248,50 +338,7 @@ async def apple_auth(request: Request, db: Session):
                 ),
             )
 
-        # Generate tokens
-        access_token_expires = timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
-        refresh_token_expires = timedelta(days=REFRESH_TOKEN_EXPIRE_DAYS)
-
-        access_token = create_access_token(
-            data={"sub": user.email, "user_id": user.id},
-            expires_delta=access_token_expires,
-        )
-
-        refresh_token = create_refresh_token(
-            data={"sub": user.email, "user_id": user.id},
-            expires_delta=refresh_token_expires,
-        )
-
-        # Save refresh token to database
-        existing_token = db.query(Token).filter(Token.user_id == user.id).first()
-        if existing_token:
-            existing_token.refresh_token = refresh_token
-            existing_token.is_active = True
-        else:
-            new_token = Token(
-                user_id=user.id, refresh_token=refresh_token, is_active=True
-            )
-            db.add(new_token)
-        db.commit()
-
-        # Return user data and tokens
-        user_data = {
-            "id": user.id,
-            "name": user.name,
-            "email": user.email,
-            "profile_pic": user.profile_pic,
-            "provider": user.provider,
-        }
-
-        # Return tokens in headers (matching Google auth format)
-        return JSONResponse(
-            content={"user": user_data},
-            status_code=200,
-            headers={
-                "Authorization": f"Bearer {access_token}",
-                "RefreshToken": f"RefreshToken {refresh_token}",
-            },
-        )
+        return issue_login_response(db, user, is_new_user)
 
     except HTTPException as e:
         raise e

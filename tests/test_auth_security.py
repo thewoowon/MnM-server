@@ -206,3 +206,101 @@ def test_secrets_not_logged(client, capsys, caplog):
     assert "test-secret" not in out
     assert access not in out
     assert refresh not in out
+
+
+# ===================== Google =====================
+
+IOS_CLIENT_ID = "713683694099-ufm73jvspgq56394lat5cmce9tdq3tgd.apps.googleusercontent.com"
+
+
+class _FakeJwksClient:
+    class _Key:
+        key = _private_key.public_key()
+
+    def get_signing_key_from_jwt(self, token):
+        return self._Key()
+
+
+@pytest.fixture
+def google_keys(monkeypatch):
+    monkeypatch.setattr(auth_service, "_google_jwks_client", lambda: _FakeJwksClient())
+
+
+def google_token(sub="g-sub", email="me@gmail.com", aud=IOS_CLIENT_ID, verified=True, key=None):
+    claims = {
+        "iss": "https://accounts.google.com",
+        "aud": aud,
+        "sub": sub,
+        "email": email,
+        "email_verified": verified,
+        "name": "구글 사용자",
+        "picture": "https://example.com/p.png",
+        "iat": int(time.time()),
+        "exp": int(time.time()) + 600,
+    }
+    return jwt.encode(claims, key or _private_key, algorithm="RS256", headers={"kid": KID})
+
+
+def test_google_id_token_login_new_then_existing(client, google_keys):
+    res = client.post("/api/v1/auth/google", json={"id_token": google_token()})
+    assert res.status_code == 200
+    assert res.json()["is_new_user"] is True
+    assert res.json()["user"]["email"] == "me@gmail.com"
+    first_id = user_id_from_response(res)
+
+    res = client.post("/api/v1/auth/google", json={"id_token": google_token()})
+    assert res.status_code == 200
+    assert res.json()["is_new_user"] is False
+    assert user_id_from_response(res) == first_id
+
+
+def test_google_id_token_ignores_body_email(client, google_keys):
+    victim_id = add_user("victim@example.com")
+    res = client.post(
+        "/api/v1/auth/google",
+        json={"id_token": google_token(email="attacker@gmail.com"), "email": "victim@example.com"},
+    )
+    assert res.status_code == 200
+    assert user_id_from_response(res) != victim_id
+
+
+def test_google_legacy_user_linked_on_first_id_token_login(client, google_keys):
+    uid = add_user("old@gmail.com", provider="google", provider_id="")
+    res = client.post(
+        "/api/v1/auth/google", json={"id_token": google_token(sub="old-sub", email="old@gmail.com")}
+    )
+    assert res.status_code == 200
+    assert user_id_from_response(res) == uid
+    db = SyncSessionLocal()
+    assert db.get(User, uid).provider_id == "old-sub"
+    db.close()
+
+
+@pytest.mark.parametrize(
+    "token_kwargs",
+    [
+        {"aud": "someone-else.apps.googleusercontent.com"},
+        {"verified": False},
+        {"key": rsa.generate_private_key(public_exponent=65537, key_size=2048)},
+    ],
+    ids=["wrong-audience", "unverified-email", "forged-signature"],
+)
+def test_google_bad_id_token_rejected(client, google_keys, token_kwargs):
+    res = client.post("/api/v1/auth/google", json={"id_token": google_token(**token_kwargs)})
+    assert res.status_code == 400
+
+
+def test_google_legacy_email_login_still_works_by_default(client, monkeypatch):
+    # 이미 배포된 1.0.1 앱 호환: 스위치를 끄기 전까지는 기존 방식 유지
+    monkeypatch.delenv("ALLOW_LEGACY_GOOGLE_LOGIN", raising=False)
+    res = client.post("/api/v1/auth/google", json={"email": "legacy@gmail.com"})
+    assert res.status_code == 200
+
+
+def test_google_legacy_email_login_blocked_when_switch_off(client, monkeypatch):
+    victim_id = add_user("victim@example.com")
+    monkeypatch.setenv("ALLOW_LEGACY_GOOGLE_LOGIN", "false")
+    res = client.post("/api/v1/auth/google", json={"email": "victim@example.com"})
+    assert res.status_code == 426
+    assert "authorization" not in res.headers
+    assert victim_id

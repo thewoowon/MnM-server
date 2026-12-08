@@ -304,3 +304,47 @@ def test_google_legacy_email_login_blocked_when_switch_off(client, monkeypatch):
     assert res.status_code == 426
     assert "authorization" not in res.headers
     assert victim_id
+
+
+# ===================== Diary =====================
+
+
+def auth_header(user_id: int) -> dict:
+    token = jwt.encode(
+        {"sub": "u@example.com", "user_id": user_id, "exp": int(time.time()) + 600},
+        "test-secret",
+        algorithm="HS256",
+    )
+    return {"Authorization": f"Bearer {token}"}
+
+
+def test_diary_same_day_save_updates_content(client):
+    uid = add_user("diary@example.com")
+    h = auth_header(uid)
+    body = {"content": "첫 번째", "diary_date": "2026-12-09"}
+    assert client.post("/api/v1/diaries/", json=body, headers=h).status_code == 200
+
+    body["content"] = "고쳐 쓴 내용"
+    res = client.post("/api/v1/diaries/", json=body, headers=h)
+    assert res.status_code == 200
+
+    res = client.get("/api/v1/diaries/date/2026-12-09", headers=h)
+    assert res.json()["content"] == "고쳐 쓴 내용"
+
+
+# ===================== App version (강제 업데이트) =====================
+
+
+def test_app_version_defaults_do_not_force_update(client, monkeypatch):
+    monkeypatch.delenv("IOS_MIN_APP_VERSION", raising=False)
+    res = client.get("/api/v1/app/version")
+    assert res.status_code == 200
+    assert res.json()["ios"]["min_version"] == "0.0.0"
+    assert "com.lululala.mnm" in res.json()["android"]["store_url"]
+
+
+def test_app_version_from_env(client, monkeypatch):
+    monkeypatch.setenv("IOS_MIN_APP_VERSION", "1.1.2")
+    monkeypatch.setenv("IOS_STORE_URL", "https://apps.apple.com/app/id123")
+    body = client.get("/api/v1/app/version").json()
+    assert body["ios"] == {"min_version": "1.1.2", "store_url": "https://apps.apple.com/app/id123"}

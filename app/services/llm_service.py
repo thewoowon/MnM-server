@@ -6,7 +6,9 @@ from openai import OpenAI
 from typing import List, Dict
 from app.core.config import settings
 import json
+import logging
 
+logger = logging.getLogger(__name__)
 
 client = OpenAI(api_key=settings.OPENAI_API_KEY)
 
@@ -74,8 +76,6 @@ def extract_keywords_from_diary(diary_content: str, purpose: str) -> Dict[str, a
         # JSON 응답 파싱
         result = json.loads(response.choices[0].message.content.strip())
 
-        print(f"OpenAI API 응답: {result}")
-
         # 키워드 최대 10개로 제한
         if "keywords" in result:
             result["keywords"] = result["keywords"][:10]
@@ -83,7 +83,7 @@ def extract_keywords_from_diary(diary_content: str, purpose: str) -> Dict[str, a
         return result
 
     except Exception as e:
-        print(f"OpenAI API 에러: {e}")
+        logger.warning("OpenAI API error: %s", type(e).__name__)
         # 에러 발생 시 기본 응답 반환
         return {
             "keywords": [purpose] if purpose else ["일상", "힐링"],

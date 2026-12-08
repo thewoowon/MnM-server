@@ -17,7 +17,6 @@ JWT_ALGORITHM = os.getenv("JWT_ALGORITHM")
 
 def decode_token(token: str):
     try:
-        logger.info(f"Decoding token: {token}")
         payload = jwt.decode(token, JWT_SECRET_KEY, algorithms=[JWT_ALGORITHM])
         user_id: str = payload.get("user_id")
         if user_id is None:
@@ -31,7 +30,6 @@ def decode_token(token: str):
                 },
                 headers={"WWW-Authenticate": "Bearer"},
             )
-        logger.info(f"Token is valid. User ID: {user_id}")
         return user_id
     except jwt.ExpiredSignatureError:
         logger.warning("Token has expired")
@@ -58,5 +56,4 @@ def decode_token(token: str):
 
 
 def get_current_user(token: str = Depends(oauth2_scheme)):
-    logger.info(f"Received token: {token}")
     return decode_token(token)

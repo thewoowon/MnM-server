@@ -1,3 +1,4 @@
+import logging
 from fastapi import APIRouter, Request, Depends, HTTPException
 from fastapi.responses import JSONResponse
 from app.core.security import get_current_user
@@ -53,5 +54,5 @@ async def logout(
             content={"message": "Logged out successfully"}, status_code=200
         )
     except Exception as e:
-        print("Logout error:", e)
+        logging.getLogger(__name__).warning("logout error: %s", type(e).__name__)
         raise HTTPException(status_code=400, detail="Logout failed")

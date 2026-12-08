@@ -1,0 +1,208 @@
+"""
+인증 보안 회귀 테스트.
+
+Apple 공개키 조회(requests.get)를 테스트용 RSA 키로 바꿔치기해서,
+실제 Apple 서버 없이 identity token 검증 흐름 전체를 검사한다.
+"""
+import base64
+import os
+import tempfile
+import time
+
+# app 모듈 import 전에 환경을 고정해야 한다 (모듈 로드 시점에 읽음).
+_db_file = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+os.environ["DATABASE_URL"] = f"sqlite+aiosqlite:///{_db_file.name}"
+os.environ["JWT_SECRET_KEY"] = "test-secret"
+os.environ["JWT_ALGORITHM"] = "HS256"
+os.environ["APPLE_BUNDLE_ID"] = "com.lululala.mnm"
+
+import jwt  # noqa: E402
+import pytest  # noqa: E402
+from cryptography.hazmat.primitives.asymmetric import rsa  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
+
+from app.db.base import Base  # noqa: E402
+from app.db.session import SyncSessionLocal, sync_engine  # noqa: E402
+from app.main import app  # noqa: E402
+from app.models import User  # noqa: E402
+from app.services import auth_service  # noqa: E402
+
+KID = "test-kid"
+_private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+
+
+def _b64url_uint(n: int) -> str:
+    raw = n.to_bytes((n.bit_length() + 7) // 8, "big")
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+
+_pub = _private_key.public_key().public_numbers()
+JWKS = {
+    "keys": [
+        {
+            "kty": "RSA",
+            "kid": KID,
+            "alg": "RS256",
+            "use": "sig",
+            "n": _b64url_uint(_pub.n),
+            "e": _b64url_uint(_pub.e),
+        }
+    ]
+}
+
+
+def apple_token(sub: str, email: str | None, aud: str = "com.lululala.mnm") -> str:
+    claims = {
+        "iss": "https://appleid.apple.com",
+        "aud": aud,
+        "sub": sub,
+        "iat": int(time.time()),
+        "exp": int(time.time()) + 600,
+    }
+    if email:
+        claims["email"] = email
+    return jwt.encode(claims, _private_key, algorithm="RS256", headers={"kid": KID})
+
+
+class _FakeResponse:
+    def json(self):
+        return JWKS
+
+
+@pytest.fixture(autouse=True)
+def setup(monkeypatch):
+    monkeypatch.setattr(auth_service.requests, "get", lambda *a, **k: _FakeResponse())
+    Base.metadata.drop_all(bind=sync_engine)
+    Base.metadata.create_all(bind=sync_engine)
+    yield
+
+
+@pytest.fixture
+def client():
+    return TestClient(app)
+
+
+def add_user(email: str, provider: str = "google", provider_id: str = "") -> int:
+    db = SyncSessionLocal()
+    try:
+        u = User(name="victim", email=email, provider=provider, provider_id=provider_id)
+        db.add(u)
+        db.commit()
+        return u.id
+    finally:
+        db.close()
+
+
+def user_id_from_response(res) -> int:
+    token = res.headers["authorization"].removeprefix("Bearer ")
+    return jwt.decode(token, "test-secret", algorithms=["HS256"])["user_id"]
+
+
+# --- Apple: 요청 본문 email로 남의 계정에 들어갈 수 없어야 한다 ---
+
+
+def test_apple_body_email_cannot_take_over_other_account(client):
+    victim_id = add_user("victim@example.com")
+
+    # 공격자는 자기 Apple 계정으로 받은 정상 토큰 + 피해자 email을 본문에 넣는다
+    token = apple_token(sub="attacker-sub", email="attacker@privaterelay.appleid.com")
+    res = client.post(
+        "/api/v1/auth/apple",
+        json={"identityToken": token, "email": "victim@example.com"},
+    )
+
+    assert res.status_code == 200
+    assert user_id_from_response(res) != victim_id
+    assert res.json()["user"]["email"] == "attacker@privaterelay.appleid.com"
+
+
+def test_apple_without_token_email_cannot_use_body_email(client):
+    add_user("victim@example.com")
+
+    token = apple_token(sub="attacker-sub", email=None)
+    res = client.post(
+        "/api/v1/auth/apple",
+        json={"identityToken": token, "email": "victim@example.com"},
+    )
+
+    assert res.status_code == 400
+
+
+# --- Apple: 정상 사용자는 계속 로그인되어야 한다 (기존 앱 호환) ---
+
+
+def test_apple_existing_user_found_by_sub_even_without_email(client):
+    uid = add_user("me@privaterelay.appleid.com", provider="apple", provider_id="my-sub")
+
+    # 재로그인 시 Apple은 email을 안 줄 수 있다 → sub로 찾아야 한다
+    res = client.post(
+        "/api/v1/auth/apple", json={"identityToken": apple_token("my-sub", None)}
+    )
+
+    assert res.status_code == 200
+    assert user_id_from_response(res) == uid
+
+
+def test_apple_new_user_created_from_token_email(client):
+    res = client.post(
+        "/api/v1/auth/apple",
+        json={"identityToken": apple_token("new-sub", "new@example.com"), "name": "새 사용자"},
+    )
+
+    assert res.status_code == 200
+    assert res.json()["user"]["email"] == "new@example.com"
+    assert res.json()["user"]["name"] == "새 사용자"
+
+
+def test_apple_token_for_other_app_rejected(client):
+    res = client.post(
+        "/api/v1/auth/apple",
+        json={"identityToken": apple_token("s", "a@b.com", aud="com.other.app")},
+    )
+    assert res.status_code == 400
+
+
+def test_apple_forged_token_rejected(client):
+    other_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    forged = jwt.encode(
+        {
+            "iss": "https://appleid.apple.com",
+            "aud": "com.lululala.mnm",
+            "sub": "x",
+            "email": "victim@example.com",
+            "exp": int(time.time()) + 600,
+        },
+        other_key,
+        algorithm="RS256",
+        headers={"kid": KID},
+    )
+    res = client.post("/api/v1/auth/apple", json={"identityToken": forged})
+    assert res.status_code == 400
+
+
+# --- 이메일로 사용자 정보를 조회하는 공개 API는 없어야 한다 ---
+
+
+def test_user_lookup_by_email_removed(client):
+    add_user("victim@example.com")
+    res = client.get("/api/v1/users/email/victim@example.com")
+    assert res.status_code in (401, 404, 405)
+
+
+# --- 서명 키/토큰이 로그에 찍히지 않아야 한다 ---
+
+
+def test_secrets_not_logged(client, capsys, caplog):
+    caplog.set_level("DEBUG")
+    res = client.post(
+        "/api/v1/auth/apple",
+        json={"identityToken": apple_token("log-sub", "log@example.com")},
+    )
+    assert res.status_code == 200
+    access = res.headers["authorization"].removeprefix("Bearer ")
+    refresh = res.headers["refreshtoken"].removeprefix("RefreshToken ")
+
+    out = capsys.readouterr().out + caplog.text
+    assert "test-secret" not in out
+    assert access not in out
+    assert refresh not in out

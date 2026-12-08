@@ -18,28 +18,26 @@ from app.models.token import Token
 import os
 import base64
 import json
+import logging
 from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicNumbers
 from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives import serialization
+
+logger = logging.getLogger(__name__)
 
 JWT_SECRET_KEY = os.getenv("JWT_SECRET_KEY")
 JWT_ALGORITHM = os.getenv("JWT_ALGORITHM")
 GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID")
 APPLE_PUBLIC_KEYS_URL = "https://appleid.apple.com/auth/keys"
+# iOS 앱의 실제 bundle id. Apple identity token의 aud(audience)와 일치해야 한다.
+APPLE_BUNDLE_ID = os.getenv("APPLE_BUNDLE_ID", "com.lululala.mnm")
 
 
 def create_access_token(data: dict, expires_delta: timedelta):
-    print("Creating access token with data:", data)
     to_encode = data.copy()
-    print("Data to encode:", to_encode)
     expire = datetime.now(timezone.utc) + expires_delta
-    print("Token expiration time:", expire)
     to_encode.update({"exp": expire})
-    print("Final payload to encode:", to_encode)
-    print("JWT Secret Key:", JWT_SECRET_KEY)
-    print("JWT Algorithm:", JWT_ALGORITHM)
     encoded_jwt = jwt.encode(to_encode, JWT_SECRET_KEY, algorithm=JWT_ALGORITHM)
-    print("Encoded JWT:", encoded_jwt)
     return encoded_jwt
 
 
@@ -52,13 +50,13 @@ def create_refresh_token(data: dict, expires_delta: timedelta):
 
 
 async def google_auth(request: Request, db: Session):
+    # TODO(security): 현재는 요청 본문의 email만으로 로그인시킨다 (검증 없음).
+    # 앱 1.0.2가 id_token을 보내기 시작하면, 여기서 Google id_token을 검증하고
+    # email-only 요청은 거부하도록 바꿔야 한다.
     try:
-        
         data = await request.json()
-        print("Received Google auth data:", data)
-        
+
         email = data.get("email")
-        print("Extracted email from request data:", email)
 
         if not email:
             raise HTTPException(status_code=400, detail="Email is missing in token")
@@ -67,7 +65,6 @@ async def google_auth(request: Request, db: Session):
         user = db.query(User).filter(User.email == email).first()
 
         if not user:
-            print("Creating new user for email:", email)
             # 새로운 사용자 생성
             user = create_user(
                 db=db,
@@ -79,28 +76,20 @@ async def google_auth(request: Request, db: Session):
                     provider_id=data.get("sub", ""),
                 ),
             )
-        print("User found/created:", user.email)
 
         # 토큰 생성
         access_token_expires = timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
         refresh_token_expires = timedelta(days=REFRESH_TOKEN_EXPIRE_DAYS)
-
-        print("Generating tokens for user:", user.email)
 
         access_token = create_access_token(
             data={"sub": user.email, "user_id": user.id},
             expires_delta=access_token_expires,
         )
 
-        print("Access token generated for user:", user.email)
         refresh_token = create_refresh_token(
             data={"sub": user.email, "user_id": user.id},
             expires_delta=refresh_token_expires,
         )
-
-        print("Generated tokens for user:", user.email)
-        print("Access Token:", access_token)
-        print("Refresh Token:", refresh_token)
 
         # Refresh Token을 DB에 저장
         existing_token = db.query(Token).filter(Token.user_id == user.id).first()
@@ -114,8 +103,6 @@ async def google_auth(request: Request, db: Session):
             db.add(new_token)
         db.commit()
 
-        print("Saved refresh token to database for user:", user.email)
-
         # 사용자 데이터 및 토큰 반환
         user_data = {
             "id": user.id,
@@ -124,8 +111,6 @@ async def google_auth(request: Request, db: Session):
             "profile_pic": user.profile_pic,
             "provider": user.provider,
         }
-
-        print("Returning user data and tokens")
 
         # RN 앱 형식에 맞게 헤더로 토큰 반환
         return JSONResponse(
@@ -137,8 +122,7 @@ async def google_auth(request: Request, db: Session):
             },
         )
     except Exception as e:
-        print("Error:", e)
-        print("Failed to verify token")
+        logger.warning("auth error: %s", type(e).__name__)
         raise HTTPException(status_code=400, detail="Invalid token")
 
 
@@ -186,20 +170,38 @@ def verify_apple_identity_token(identity_token: str):
             identity_token,
             public_key,
             algorithms=[alg],
-            audience=os.getenv("APPLE_BUNDLE_ID", "com.movieandme.app"),
+            audience=APPLE_BUNDLE_ID,
+            issuer="https://appleid.apple.com",
         )
 
-        print("Decoded Apple token:", decoded_token)
         return decoded_token
 
     except jwt.ExpiredSignatureError:
         raise HTTPException(status_code=400, detail="Apple token has expired")
     except jwt.InvalidTokenError as e:
-        print("Invalid Apple token:", e)
+        logger.warning("auth error: %s", type(e).__name__)
         raise HTTPException(status_code=400, detail="Invalid Apple token")
     except Exception as e:
-        print("Error verifying Apple token:", e)
+        logger.warning("auth error: %s", type(e).__name__)
         raise HTTPException(status_code=400, detail="Failed to verify Apple token")
+
+
+def find_apple_user(db: Session, apple_user_id: str, token_email: str | None):
+    """
+    검증된 Apple 토큰 값으로만 사용자를 찾는다.
+    1) Apple 고유 ID(sub)로 조회 — 가장 확실한 식별자
+    2) 없으면 토큰에 담긴(Apple이 검증한) email로 조회
+    """
+    user = (
+        db.query(User)
+        .filter(User.provider == "apple", User.provider_id == apple_user_id)
+        .first()
+    )
+    if user:
+        return user
+    if token_email:
+        return db.query(User).filter(User.email == token_email).first()
+    return None
 
 
 async def apple_auth(request: Request, db: Session):
@@ -208,10 +210,10 @@ async def apple_auth(request: Request, db: Session):
     """
     try:
         data = await request.json()
-        print("Received Apple auth data:", data)
 
         identity_token = data.get("identityToken")
-        email = data.get("email")
+        # 요청 본문의 email은 신뢰하지 않는다 (누구나 임의 값을 넣을 수 있음).
+        # 계정 식별에는 Apple이 서명한 identity token의 sub / email만 사용한다.
         name = data.get("name")
 
         if not identity_token:
@@ -222,45 +224,33 @@ async def apple_auth(request: Request, db: Session):
         # Verify Apple's identity token
         decoded_token = verify_apple_identity_token(identity_token)
 
-        # Extract email from token (Apple provides email in the token)
         token_email = decoded_token.get("email")
         apple_user_id = decoded_token.get("sub")
 
-        # Use email from request if available, otherwise use email from token
-        user_email = email or token_email
+        if not apple_user_id:
+            raise HTTPException(status_code=400, detail="Invalid Apple token")
 
-        if not user_email:
-            raise HTTPException(
-                status_code=400, detail="Email not found in Apple token"
-            )
-
-        print("Apple user email:", user_email)
-        print("Apple user ID:", apple_user_id)
-
-        # Find or create user
-        user = db.query(User).filter(User.email == user_email).first()
+        user = find_apple_user(db, apple_user_id, token_email)
 
         if not user:
-            print("Creating new user for Apple email:", user_email)
-            # Create new user
+            if not token_email:
+                raise HTTPException(
+                    status_code=400, detail="Email not found in Apple token"
+                )
             user = create_user(
                 db=db,
                 user=UserCreate(
                     name=name or "Apple User",
-                    email=user_email,
+                    email=token_email,
                     profile_pic=DEFAULT_PROFILE_PIC,
                     provider="apple",
                     provider_id=apple_user_id,
                 ),
             )
-        else:
-            print("Existing user found:", user.email)
 
         # Generate tokens
         access_token_expires = timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
         refresh_token_expires = timedelta(days=REFRESH_TOKEN_EXPIRE_DAYS)
-
-        print("Generating tokens for user:", user.email)
 
         access_token = create_access_token(
             data={"sub": user.email, "user_id": user.id},
@@ -271,8 +261,6 @@ async def apple_auth(request: Request, db: Session):
             data={"sub": user.email, "user_id": user.id},
             expires_delta=refresh_token_expires,
         )
-
-        print("Generated tokens for Apple user:", user.email)
 
         # Save refresh token to database
         existing_token = db.query(Token).filter(Token.user_id == user.id).first()
@@ -286,8 +274,6 @@ async def apple_auth(request: Request, db: Session):
             db.add(new_token)
         db.commit()
 
-        print("Saved refresh token to database for Apple user:", user.email)
-
         # Return user data and tokens
         user_data = {
             "id": user.id,
@@ -296,8 +282,6 @@ async def apple_auth(request: Request, db: Session):
             "profile_pic": user.profile_pic,
             "provider": user.provider,
         }
-
-        print("Returning user data and tokens for Apple user")
 
         # Return tokens in headers (matching Google auth format)
         return JSONResponse(
@@ -312,7 +296,7 @@ async def apple_auth(request: Request, db: Session):
     except HTTPException as e:
         raise e
     except Exception as e:
-        print("Apple auth error:", e)
+        logger.warning("auth error: %s", type(e).__name__)
         raise HTTPException(status_code=400, detail="Apple authentication failed")
 
 
@@ -401,7 +385,7 @@ async def refresh_token_func(request: Request, db: Session):
     except HTTPException as e:
         raise e
     except Exception as e:
-        print("Error:", e)
+        logger.warning("auth error: %s", type(e).__name__)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or expired refresh token",

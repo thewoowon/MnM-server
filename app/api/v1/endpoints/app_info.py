@@ -12,6 +12,7 @@ from fastapi import APIRouter
 router = APIRouter()
 
 ANDROID_PACKAGE = "com.lululala.mnm"
+IOS_APP_STORE_ID = "6755650023"
 
 
 def _platform_info(prefix: str, default_store_url: str) -> dict:
@@ -25,7 +26,9 @@ def _platform_info(prefix: str, default_store_url: str) -> dict:
 @router.get("/version")
 def app_version():
     return {
-        "ios": _platform_info("IOS", ""),
+        "ios": _platform_info(
+            "IOS", f"https://apps.apple.com/app/id{IOS_APP_STORE_ID}"
+        ),
         "android": _platform_info(
             "ANDROID",
             f"https://play.google.com/store/apps/details?id={ANDROID_PACKAGE}",

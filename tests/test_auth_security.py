@@ -341,6 +341,7 @@ def test_app_version_defaults_do_not_force_update(client, monkeypatch):
     assert res.status_code == 200
     assert res.json()["ios"]["min_version"] == "0.0.0"
     assert "com.lululala.mnm" in res.json()["android"]["store_url"]
+    assert res.json()["ios"]["store_url"] == "https://apps.apple.com/app/id6755650023"
 
 
 def test_app_version_from_env(client, monkeypatch):

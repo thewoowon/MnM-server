@@ -9,7 +9,7 @@ from typing import List, Optional
 
 
 def create_diary(db: Session, user_id: int, diary_data: DiaryCreate) -> Diary:
-    """일기 생성"""
+    """일기 저장 (해당 날짜에 이미 있으면 내용을 수정한다)"""
     # 유저 존재 확인
     user = db.query(User).filter(User.id == user_id).first()
     if not user:
@@ -25,10 +25,12 @@ def create_diary(db: Session, user_id: int, diary_data: DiaryCreate) -> Diary:
     ).first()
 
     if existing_diary:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Diary already exists for {diary_date}"
-        )
+        # 같은 날 일기를 고쳐 쓰면 수정 내용이 저장되어야 한다
+        # (기존에는 400을 돌려주고 앱은 이를 무시해서 수정분이 사라졌다)
+        existing_diary.content = diary_data.content
+        db.commit()
+        db.refresh(existing_diary)
+        return existing_diary
 
     # 새 일기 생성
     new_diary = Diary(

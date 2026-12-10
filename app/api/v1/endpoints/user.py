@@ -2,10 +2,9 @@ from fastapi import APIRouter, Depends
 from fastapi.responses import JSONResponse
 from pydantic import EmailStr
 from sqlalchemy.orm import Session
-from app.schemas.user import EmailVerificationResponse, UserResponse
+from app.schemas.user import EmailVerificationResponse
 from app.services.user_service import (
     check_email_exists,
-    get_user_by_email,
     get_user_by_id,
     delete_user,
 )
@@ -36,14 +35,6 @@ def read(user_id: int = Depends(get_current_user), db: Session = Depends(get_db)
         },
         status_code=200,
     )
-
-
-@router.get("/email/{email}", response_model=UserResponse)
-def read_by_email(email: EmailStr, db: Session = Depends(get_db)):
-    """
-    Get user by email
-    """
-    return get_user_by_email(db=db, email=email)
 
 
 @router.get("/verify", response_model=EmailVerificationResponse)

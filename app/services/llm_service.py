@@ -6,9 +6,13 @@ from openai import OpenAI
 from typing import List, Dict
 from app.core.config import settings
 import json
+import logging
 
+logger = logging.getLogger(__name__)
 
-client = OpenAI(api_key=settings.OPENAI_API_KEY)
+# 앱은 30초 후 요청을 포기한다. OpenAI 기본 타임아웃(10분)+재시도 2회를 그대로 두면
+# 응답이 늦을 때 사용자는 오류만 보게 되므로, 그 안에 기본 추천으로라도 응답하도록 제한한다.
+client = OpenAI(api_key=settings.OPENAI_API_KEY, timeout=20.0, max_retries=1)
 
 KEYWORDS_LIST = ["가족","갈등","감금","감성","감시","감정","강박","각성","거래","거짓","계급","고독","고립","공동체","공포","관계","관찰","광기","권력","규범","기록","기억","기회","긴박","긴장","낙인","논란","누명","도덕","동료애","몰락","무력감","미래","미디어","미스터리","배신","변화","보호","복수","분노","불균형","불신","불안","붕괴","비극","비리","빈곤","사기","사랑","상실","생존","성공","성실","성장","선택","설렘","속죄","수용","순수","시대","시간","신념","실종","억압","연결","연대","열정","영화산업","욕망","용기","우연","유대","유랑","유머","윤리","의문","의심","의식","이념","이동","이별","이주","인간성","인내","일상","일탈","자유","자아","저항","정체성","정의","정착","정치","조작","종말","존엄","존재","죄책감","질문","집단심리","집착","차별","창작","책임","천재성","침묵","침투","통제","트라우마","폭력","풍자","허무","현실","환각","해방","행복","향수","회복","희망",]
 
@@ -74,8 +78,6 @@ def extract_keywords_from_diary(diary_content: str, purpose: str) -> Dict[str, a
         # JSON 응답 파싱
         result = json.loads(response.choices[0].message.content.strip())
 
-        print(f"OpenAI API 응답: {result}")
-
         # 키워드 최대 10개로 제한
         if "keywords" in result:
             result["keywords"] = result["keywords"][:10]
@@ -83,7 +85,8 @@ def extract_keywords_from_diary(diary_content: str, purpose: str) -> Dict[str, a
         return result
 
     except Exception as e:
-        print(f"OpenAI API 에러: {e}")
+        # 모델 이름 오타(NotFoundError) 등은 추천 품질을 조용히 망가뜨리므로 원인을 남긴다
+        logger.error("OpenAI API error: %s (model=%s)", type(e).__name__, settings.OPENAI_MODEL)
         # 에러 발생 시 기본 응답 반환
         return {
             "keywords": [purpose] if purpose else ["일상", "힐링"],
